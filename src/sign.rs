@@ -5,9 +5,9 @@
 use std::{
     io::{Read, Write},
     path::PathBuf,
+    process::{Command, Stdio},
 };
 
-use card_backend_pcsc::PcscBackend;
 use openpgp_card::ocard::KeyType;
 use openpgp_card_rpgp::CardSlot;
 use pgp::{
@@ -163,8 +163,76 @@ fn lookup_signer_id_in_store(
 ///
 /// (We don't currently handle the full Certificate of the signing key, so we can't look up signing
 /// subkeys by primary fingerprint.)
+/// Locate a fallback `sq` binary (e.g. Sequoia built with Apple Secure Enclave support)
+/// to use when no matching OpenPGP card is plugged in.
+fn sq_fallback_binary() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("OCT_GIT_SQ_FALLBACK") {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
+    let candidate = data_home.join("sq-secure-enclave").join("bin").join("sq");
+    candidate.is_file().then_some(candidate)
+}
+
+fn try_sq_fallback_sign(
+    payload: &[u8],
+    signer_id: &str,
+    armor: Armor,
+    mut out: impl Write,
+    mut err: impl Write,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(sq_bin) = sq_fallback_binary() else {
+        return Ok(false);
+    };
+
+    log::info!(
+        "No matching OpenPGP card found; falling back to {:?} for signer {}",
+        sq_bin,
+        signer_id
+    );
+
+    let mut cmd = Command::new(&sq_bin);
+    cmd.args(["sign", "--signer", signer_id, "--signature-file", "-"]);
+    if matches!(armor, Armor::NoArmor) {
+        cmd.arg("--binary");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        log::warn!("sq fallback signing failed: {}", stderr_text);
+        return Err(std::io::Error::other(format!(
+            "sq fallback signing failed: {}",
+            stderr_text.trim()
+        ))
+        .into());
+    }
+
+    out.write_all(&output.stdout)?;
+    writeln!(err, "\n[GNUPG:] SIG_CREATED ")?;
+    Ok(true)
+}
+
 pub fn sign(
-    data: impl Read,
+    mut data: impl Read,
     mut out: impl Write,
     mut err: impl Write,
     mut signer_id: &str,
@@ -187,6 +255,9 @@ pub fn sign(
             signer_id = &signer_id[2..];
         }
 
+        let mut payload = Vec::new();
+        data.read_to_end(&mut payload)?;
+
         let signer_ids = lookup_signer_id_in_store(signer_id, cert_store_path)?;
 
         log::info!("looking for card with signer_id(s): {:02x?}", signer_ids);
@@ -196,9 +267,7 @@ pub fn sign(
 
         let mut signature = None;
 
-        for card in PcscBackend::cards(None)? {
-            let card = card?;
-            let mut card = openpgp_card::Card::new(card)?;
+        for (ident, mut card) in crate::card::ordered_cards()? {
             let mut tx = card.transaction()?;
 
             if let Some(card_sig_fp) = tx.fingerprint(KeyType::Signing)? {
@@ -210,7 +279,6 @@ pub fn sign(
                     matching_card = true;
 
                     // Verify the User PIN (implicitly obtained via openpgp_card_state)
-                    let ident = tx.application_identifier()?.ident();
                     verify_pin_from_backend(&mut tx, &ident)?;
 
                     // A signer based on the card
@@ -218,13 +286,16 @@ pub fn sign(
                         notify_and_eprint("Touch confirmation required.")
                     })?;
 
-                    signature = Some(calculate_signature(cs, data)?);
+                    signature = Some(calculate_signature(cs, &payload[..])?);
                     break;
                 }
             }
         }
 
         if !matching_card {
+            if try_sq_fallback_sign(&payload, signer_id, armor, &mut out, &mut err)? {
+                return Ok(());
+            }
             notify_and_eprint(&format!("No OpenPGP card found for key {:?}.", signer_id));
             return Err(std::io::Error::other("No suitable card found.").into());
         }
